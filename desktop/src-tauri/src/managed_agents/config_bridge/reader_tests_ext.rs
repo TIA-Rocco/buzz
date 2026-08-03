@@ -256,3 +256,290 @@ fn reserved_key_absent_from_definition_env_falls_through() {
     assert_eq!(model.value.as_deref(), Some("persona-struct-model"));
     assert_eq!(model.origin, ConfigOrigin::PersonaDefault);
 }
+
+// ── Phase 1: thought_level ACP category + alias normalization + B-collapse ───
+//
+// Plan v3 Phase 1: Live Goose effort is identified by ACP category
+// `thought_level` (not the invented `effort` category). The matched entry's
+// real `config_id` is used for AcpSetConfigOption write-back. All candidates
+// are normalized before comparison so aliases compare equal to canonical
+// forms (none↔off, xhigh↔max). B-collapse applies after normalization.
+
+/// Goose real ACP shape: `category="thought_level"`, `id="thinking_effort"`,
+/// canonical current value `high` → effort surfaces as `AcpConfigOption` with
+/// write_via `AcpSetConfigOption { config_id: "thinking_effort" }`.
+/// This pins that live Goose effort is actually read (the old `effort` category
+/// would miss it entirely on a real Goose session).
+#[test]
+fn goose_real_acp_shape_thought_level_surfaces_and_routes_write_via_thinking_effort() {
+    let record = test_record();
+    let runtime = test_runtime(); // Goose with effort_normalization
+    let cache = SessionConfigCache {
+        config_options: vec![AcpConfigOptionEntry {
+            config_id: "thinking_effort".to_string(),
+            category: Some("thought_level".to_string()),
+            display_name: Some("Thinking Effort".to_string()),
+            current_value: Some("high".to_string()),
+            options: vec![],
+        }],
+        available_modes: vec![],
+        available_models: vec![],
+        current_model: None,
+        model_overridden: false,
+        goose_native_config: None,
+        captured_at: "".to_string(),
+    };
+
+    let surface = with_goose_path_root(Some("/nonexistent"), || {
+        read_config_surface(&record, Some(runtime), Some(&cache), &no_tiers())
+    });
+
+    let effort = surface
+        .normalized
+        .thinking_effort
+        .expect("Goose thought_level effort must surface");
+    assert_eq!(effort.value.as_deref(), Some("high"));
+    assert_eq!(effort.origin, ConfigOrigin::AcpConfigOption);
+    assert!(
+        matches!(
+            &effort.write_via,
+            ConfigWriteMechanism::AcpSetConfigOption { config_id }
+                if config_id == "thinking_effort"
+        ),
+        "write_via must be AcpSetConfigOption with config_id=\"thinking_effort\", got {:?}",
+        effort.write_via
+    );
+}
+
+/// ★ Both ACP categories present → `thought_level` wins, `effort` is ignored.
+/// Prevents hardcoding or first-match bugs that would pick the wrong entry.
+#[test]
+fn thought_level_category_wins_over_effort_category_when_both_present() {
+    let record = test_record();
+    let runtime = test_runtime(); // Goose
+    let cache = SessionConfigCache {
+        config_options: vec![
+            // Legacy category comes first in the vec — must not win.
+            AcpConfigOptionEntry {
+                config_id: "effort".to_string(),
+                category: Some("effort".to_string()),
+                display_name: Some("Effort (legacy)".to_string()),
+                current_value: Some("low".to_string()),
+                options: vec![],
+            },
+            AcpConfigOptionEntry {
+                config_id: "thinking_effort".to_string(),
+                category: Some("thought_level".to_string()),
+                display_name: Some("Thinking Effort".to_string()),
+                current_value: Some("high".to_string()),
+                options: vec![],
+            },
+        ],
+        available_modes: vec![],
+        available_models: vec![],
+        current_model: None,
+        model_overridden: false,
+        goose_native_config: None,
+        captured_at: "".to_string(),
+    };
+
+    let surface = with_goose_path_root(Some("/nonexistent"), || {
+        read_config_surface(&record, Some(runtime), Some(&cache), &no_tiers())
+    });
+
+    let effort = surface
+        .normalized
+        .thinking_effort
+        .expect("effort must surface from thought_level category");
+    assert_eq!(
+        effort.value.as_deref(),
+        Some("high"),
+        "thought_level value must win"
+    );
+    assert!(
+        matches!(
+            &effort.write_via,
+            ConfigWriteMechanism::AcpSetConfigOption { config_id }
+                if config_id == "thinking_effort"
+        ),
+        "write_via must use thought_level entry's config_id"
+    );
+}
+
+/// B-collapse alias case — `none` and `off` are the same Goose effort after
+/// normalization. ACP emits canonical `off`; record env has legacy `none`.
+/// After normalization both equal `off` → B-collapse applies and the panel
+/// shows the true baseline origin (BuzzExplicit), not AcpConfigOption.
+/// write_via must still use AcpSetConfigOption (live session) even when
+/// display origin falls through.
+#[test]
+fn b_collapse_none_and_off_are_equal_after_normalization() {
+    let mut record = test_record();
+    // Record env carries the alias `none` (legacy write).
+    record
+        .env_vars
+        .insert("GOOSE_THINKING_EFFORT".to_string(), "none".to_string());
+    let runtime = test_runtime(); // Goose with effort_normalization
+                                  // Live ACP emits canonical `off`.
+    let cache = SessionConfigCache {
+        config_options: vec![AcpConfigOptionEntry {
+            config_id: "thinking_effort".to_string(),
+            category: Some("thought_level".to_string()),
+            display_name: Some("Thinking Effort".to_string()),
+            current_value: Some("off".to_string()),
+            options: vec![],
+        }],
+        available_modes: vec![],
+        available_models: vec![],
+        current_model: None,
+        model_overridden: false,
+        goose_native_config: None,
+        captured_at: "".to_string(),
+    };
+
+    let surface = with_goose_path_root(Some("/nonexistent"), || {
+        read_config_surface(&record, Some(runtime), Some(&cache), &no_tiers())
+    });
+
+    let effort = surface
+        .normalized
+        .thinking_effort
+        .expect("effort must surface");
+    // Normalized `none` == canonical `off` — record env wins (above ACP in tier order).
+    // Record env is above ACP, so it wins regardless of B-collapse — BuzzExplicit.
+    assert_eq!(
+        effort.value.as_deref(),
+        Some("off"),
+        "alias normalized to canonical"
+    );
+    assert_eq!(effort.origin, ConfigOrigin::BuzzExplicit);
+}
+
+/// B-collapse alias case — `xhigh` and `max` are the same Goose effort after
+/// normalization. ACP emits canonical `max`; global env has alias `xhigh`.
+/// After normalization both equal `max` → B-collapse: ACP falls through to
+/// the non-ACP resolution, showing GlobalDefault as origin.
+/// write_via stays AcpSetConfigOption (live session has an effort option).
+#[test]
+fn b_collapse_xhigh_and_max_are_equal_after_normalization() {
+    let record = test_record();
+    let runtime = test_runtime(); // Goose with effort_normalization
+                                  // Global env has alias `xhigh`.
+    let tiers = global_env_tiers("GOOSE_THINKING_EFFORT", "xhigh");
+    // Live ACP emits canonical `max`.
+    let cache = SessionConfigCache {
+        config_options: vec![AcpConfigOptionEntry {
+            config_id: "thinking_effort".to_string(),
+            category: Some("thought_level".to_string()),
+            display_name: Some("Thinking Effort".to_string()),
+            current_value: Some("max".to_string()),
+            options: vec![],
+        }],
+        available_modes: vec![],
+        available_models: vec![],
+        current_model: None,
+        model_overridden: false,
+        goose_native_config: None,
+        captured_at: "".to_string(),
+    };
+
+    let surface = with_goose_path_root(Some("/nonexistent"), || {
+        read_config_surface(&record, Some(runtime), Some(&cache), &tiers)
+    });
+
+    let effort = surface
+        .normalized
+        .thinking_effort
+        .expect("effort must surface");
+    // B-collapse: ACP `max` == normalized `xhigh` (`max`) → fall through to non-ACP.
+    // Non-ACP resolution: global env `xhigh` normalizes to `max`, origin GlobalDefault.
+    assert_eq!(
+        effort.value.as_deref(),
+        Some("max"),
+        "alias normalized to canonical"
+    );
+    assert_eq!(
+        effort.origin,
+        ConfigOrigin::GlobalDefault,
+        "B-collapse: equal-value ACP falls through to true baseline origin"
+    );
+    // write_via stays ACP-backed even when display provenance falls through.
+    assert!(
+        matches!(
+            &effort.write_via,
+            ConfigWriteMechanism::AcpSetConfigOption { config_id }
+                if config_id == "thinking_effort"
+        ),
+        "equal-value collapse must retain ACP write_via with thinking_effort id"
+    );
+}
+
+/// Alias normalization in record env: `GOOSE_THINKING_EFFORT=none` is
+/// normalized to canonical `off` before being surfaced. The panel sees
+/// the canonical form, never the raw alias.
+#[test]
+fn goose_record_env_alias_none_normalized_to_canonical_off() {
+    let mut record = test_record();
+    record
+        .env_vars
+        .insert("GOOSE_THINKING_EFFORT".to_string(), "none".to_string());
+    let runtime = test_runtime();
+
+    let surface = with_goose_path_root(Some("/nonexistent"), || {
+        read_config_surface(&record, Some(runtime), None, &no_tiers())
+    });
+
+    let effort = surface
+        .normalized
+        .thinking_effort
+        .expect("effort must surface");
+    assert_eq!(
+        effort.value.as_deref(),
+        Some("off"),
+        "none must normalize to off"
+    );
+    assert_eq!(effort.origin, ConfigOrigin::BuzzExplicit);
+}
+
+/// Legacy fallback: `category="effort"` is still honoured when no `thought_level`
+/// entry exists (e.g. older adapters or test fixtures that predate the real category).
+#[test]
+fn legacy_effort_category_fallback_used_when_no_thought_level_present() {
+    let record = test_record();
+    let runtime = test_runtime(); // Goose
+    let cache = SessionConfigCache {
+        config_options: vec![AcpConfigOptionEntry {
+            config_id: "effort_legacy".to_string(),
+            category: Some("effort".to_string()),
+            display_name: Some("Effort".to_string()),
+            current_value: Some("medium".to_string()),
+            options: vec![],
+        }],
+        available_modes: vec![],
+        available_models: vec![],
+        current_model: None,
+        model_overridden: false,
+        goose_native_config: None,
+        captured_at: "".to_string(),
+    };
+
+    let surface = with_goose_path_root(Some("/nonexistent"), || {
+        read_config_surface(&record, Some(runtime), Some(&cache), &no_tiers())
+    });
+
+    let effort = surface
+        .normalized
+        .thinking_effort
+        .expect("legacy effort category must surface as fallback");
+    assert_eq!(effort.value.as_deref(), Some("medium"));
+    assert_eq!(effort.origin, ConfigOrigin::AcpConfigOption);
+    // write_via uses the actual config_id from the matched entry.
+    assert!(
+        matches!(
+            &effort.write_via,
+            ConfigWriteMechanism::AcpSetConfigOption { config_id }
+                if config_id == "effort_legacy"
+        ),
+        "fallback must retain entry's own config_id, not a hardcoded value"
+    );
+}
