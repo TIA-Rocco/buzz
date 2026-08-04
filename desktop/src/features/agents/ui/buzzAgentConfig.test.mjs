@@ -9,6 +9,7 @@ import {
   BUZZ_AGENT_THINKING_EFFORT_VALUES,
   getProviderEffortConfig,
   isBuzzAgentRuntime,
+  normalizeEffortValue,
 } from "./buzzAgentConfig.ts";
 
 // ---------------------------------------------------------------------------
@@ -620,4 +621,53 @@ test("effort none is invalid for anthropic manual-budget (should trigger auto-cl
     !validValues.includes("none"),
     "none must not be in manual-budget set",
   );
+});
+
+// ---------------------------------------------------------------------------
+// normalizeEffortValue — Goose canonical alias normalization
+// ---------------------------------------------------------------------------
+//
+// Source: goose `crates/goose-provider-types/src/thinking.rs:277-308`
+// Canonical: off|low|medium|high|max
+// Aliases: none|disabled→off, med→medium, xhigh→max (case-insensitive)
+
+const GOOSE_VALUES = ["off", "low", "medium", "high", "max"];
+
+test("normalizeEffortValue_canonical_values_pass_through", () => {
+  for (const v of GOOSE_VALUES) {
+    assert.equal(normalizeEffortValue(v, GOOSE_VALUES), v);
+  }
+});
+
+test("normalizeEffortValue_none_to_off", () => {
+  assert.equal(normalizeEffortValue("none", GOOSE_VALUES), "off");
+});
+
+test("normalizeEffortValue_disabled_to_off", () => {
+  assert.equal(normalizeEffortValue("disabled", GOOSE_VALUES), "off");
+});
+
+test("normalizeEffortValue_med_to_medium", () => {
+  assert.equal(normalizeEffortValue("med", GOOSE_VALUES), "medium");
+});
+
+test("normalizeEffortValue_xhigh_to_max", () => {
+  assert.equal(normalizeEffortValue("xhigh", GOOSE_VALUES), "max");
+});
+
+test("normalizeEffortValue_case_insensitive", () => {
+  assert.equal(normalizeEffortValue("HIGH", GOOSE_VALUES), "high");
+  assert.equal(normalizeEffortValue("NONE", GOOSE_VALUES), "off");
+  assert.equal(normalizeEffortValue("XHIGH", GOOSE_VALUES), "max");
+});
+
+test("normalizeEffortValue_invalid_returns_null", () => {
+  assert.equal(normalizeEffortValue("minimal", GOOSE_VALUES), null);
+  assert.equal(normalizeEffortValue("unknown", GOOSE_VALUES), null);
+});
+
+test("normalizeEffortValue_null_acceptedValues_passthrough", () => {
+  // buzz-agent path: no static vocab, pass through raw value unchanged.
+  assert.equal(normalizeEffortValue("xhigh", null), "xhigh");
+  assert.equal(normalizeEffortValue("minimal", null), "minimal");
 });

@@ -2,7 +2,10 @@ import type {
   AcpRuntimeCatalogEntry,
   GlobalAgentConfig,
 } from "@/shared/api/types";
-import { BUZZ_AGENT_THINKING_EFFORT } from "../ui/buzzAgentConfig";
+import {
+  BUZZ_AGENT_THINKING_EFFORT,
+  normalizeEffortValue,
+} from "../ui/buzzAgentConfig";
 
 /**
  * Lifecycle status of the ACP runtime catalog query on a per-agent surface.
@@ -81,6 +84,9 @@ export type AgentConfigFieldDescriptor =
         | { kind: "acpConfigOption"; id: string; category: string };
       render: "control" | "deferredUntilNativeOptionsAvailable";
       value: string | null;
+      /** Set when a legacy key's value is being shown via fallback; callers
+       * should add this key to hidden-keys to suppress the duplicate row. */
+      legacyConsumedKey?: string;
     }
   | {
       kind: "maxOutputTokens" | "contextLimit" | "maxRounds";
@@ -204,19 +210,47 @@ export function deriveAgentConfigFieldModel({
   });
 
   if (runtime?.thinkingEnvVar) {
+    const nativeKey = runtime.thinkingEnvVar;
+    const isBuzzAgent = runtime.id === "buzz-agent";
+    // Read native key first; fall back to legacy key for pre-migration saves.
+    // Legacy fallback applies only when native key ≠ legacy key (non-buzz-agent).
+    const nativeRaw = valueFromEnv(config, nativeKey);
+    const legacyRaw = !isBuzzAgent
+      ? valueFromEnv(config, BUZZ_AGENT_THINKING_EFFORT)
+      : null;
+    // Normalize before display: none→off, xhigh→max, case-fold. Invalid values
+    // are treated as absent (matches spawn skip-as-absent policy).
+    const acceptedValues = isBuzzAgent
+      ? null
+      : (runtime.acceptedEffortValues ?? null);
+    const nativeValue = nativeRaw
+      ? (normalizeEffortValue(nativeRaw, acceptedValues) ?? null)
+      : null;
+    const legacyValue = legacyRaw
+      ? (normalizeEffortValue(legacyRaw, acceptedValues) ?? null)
+      : null;
+    const effortValue = nativeValue ?? legacyValue;
+    // When legacy IS consumed as effort (no native value, valid legacy fallback),
+    // suppress the duplicate advanced-env row by reporting the legacy key as
+    // a persistence key so callers can add it to the hidden-keys set.
+    const legacyConsumed = !nativeValue && !!legacyValue;
     fields.push({
       kind: "effort",
-      optionSource:
-        runtime.id === "buzz-agent"
-          ? "buzzAgentCatalog"
+      optionSource: isBuzzAgent
+        ? "buzzAgentCatalog"
+        : runtime.acceptedEffortValues
+          ? "harnessNative"
           : "legacyProviderModelCatalog",
       currentPersistence: {
         kind: "envVar",
-        key: BUZZ_AGENT_THINKING_EFFORT,
+        key: nativeKey,
       },
-      targetApplication: { kind: "envVar", key: runtime.thinkingEnvVar },
+      targetApplication: { kind: "envVar", key: nativeKey },
       render: "control",
-      value: valueFromEnv(config, BUZZ_AGENT_THINKING_EFFORT),
+      value: effortValue,
+      legacyConsumedKey: legacyConsumed
+        ? BUZZ_AGENT_THINKING_EFFORT
+        : undefined,
     });
   } else if (runtime?.id === "claude") {
     fields.push({
@@ -291,9 +325,7 @@ export function getRenderableEffortField(
  * Per-surface consequences (assuming standard descriptor sets):
  * - Global: effort key + numeric keys rendered by the descriptors
  * - Per-agent buzz-agent: effort key + 3 numeric keys
- * - Per-agent Goose: 2 numeric keys only — Goose effort (BUZZ_AGENT_THINKING_EFFORT)
- *   stays a visible generic env row because no effort control renders per-agent
- *   for Goose (effort migration is out of scope)
+ * - Per-agent Goose: effort key (GOOSE_THINKING_EFFORT) + 2 numeric keys
  */
 export function structuredEnvKeys(
   renderedDescriptors: AgentConfigFieldDescriptor[],

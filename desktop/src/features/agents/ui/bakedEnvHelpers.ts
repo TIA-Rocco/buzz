@@ -4,6 +4,26 @@
  * them without pulling in React, Tauri IPC, or TanStack Query.
  */
 
+import { BUZZ_AGENT_THINKING_EFFORT } from "./buzzAgentConfig";
+
+const BAKED_STRUCTURED_KEYS_BASE = new Set([
+  "BUZZ_AGENT_PROVIDER",
+  "BUZZ_AGENT_MODEL",
+]);
+
+/**
+ * Returns the set of baked env keys hidden by structured controls.
+ * Only the current runtime's native effort key is hidden; a baked legacy key
+ * for a non-buzz-agent runtime remains visible as an advanced row (Delta-4).
+ */
+export function bakedStructuredKeys(
+  nativeEffortKey: string | undefined,
+): Set<string> {
+  const keys = new Set(BAKED_STRUCTURED_KEYS_BASE);
+  if (nativeEffortKey) keys.add(nativeEffortKey);
+  return keys;
+}
+
 /**
  * Return the provider option label for the zero-value (inherit) option when a
  * baked provider is present. Falls back to the raw provider id when the id
@@ -143,11 +163,40 @@ export function getInheritedAgentDefaults(
     provider: string | null;
   },
   bakedEnv: readonly BakedEnvEntry[] | undefined,
+  options?: {
+    /**
+     * The native effort env key for the current runtime (e.g. `GOOSE_THINKING_EFFORT`).
+     * When provided (and different from the legacy key), the native key is checked
+     * first and baked lookup uses native-only (no legacy fallback for baked tier).
+     * Defaults to `BUZZ_AGENT_THINKING_EFFORT` (buzz-agent behavior unchanged).
+     */
+    nativeEffortKey?: string;
+  },
 ): {
   effort: InheritedDefault;
   model: InheritedDefault;
   provider: InheritedDefault;
 } {
+  const nativeEffortKey =
+    options?.nativeEffortKey ?? BUZZ_AGENT_THINKING_EFFORT;
+  const legacyEffortKey = BUZZ_AGENT_THINKING_EFFORT;
+
+  // Effort value from global config: native key wins; fall back to legacy only
+  // when native ≠ legacy (i.e. non-buzz-agent runtime with a pre-migration save).
+  const globalNativeEffort = globalConfig.env_vars[nativeEffortKey]?.trim();
+  const globalLegacyEffort =
+    nativeEffortKey !== legacyEffortKey
+      ? globalConfig.env_vars[legacyEffortKey]?.trim()
+      : undefined;
+  const globalEffortValue = globalNativeEffort || globalLegacyEffort || null;
+
+  // Baked effort lookup: native-only for non-buzz-agent runtimes (a baked
+  // legacy key is NOT shown as Goose inherited effort — it spawns under the
+  // Buzz key and Goose never reads it; showing it would recreate the
+  // display/runtime divergence this feature removes).
+  const bakedEffortKey =
+    nativeEffortKey !== legacyEffortKey ? nativeEffortKey : legacyEffortKey;
+
   return {
     provider: resolveInheritedDefault(
       globalConfig.provider,
@@ -175,10 +224,22 @@ export function getInheritedAgentDefaults(
         ? { source: "build", value: fallback }
         : { source: null, value: "" };
     })(),
-    effort: resolveInheritedDefault(
-      globalConfig.env_vars.BUZZ_AGENT_THINKING_EFFORT,
-      bakedEnv,
-      "BUZZ_AGENT_THINKING_EFFORT",
-    ),
+    effort: (() => {
+      // Global config effort wins (native then legacy fallback).
+      if (globalEffortValue) {
+        return {
+          source: "global" as InheritedDefaultSource,
+          value: globalEffortValue,
+        };
+      }
+      // Baked effort — native-only lookup for non-buzz-agent runtimes.
+      const baked = bakedEnv?.find(
+        (entry) => entry.key === bakedEffortKey && !entry.masked,
+      );
+      const bakedValue = baked?.value.trim() ?? "";
+      return bakedValue
+        ? { source: "build" as InheritedDefaultSource, value: bakedValue }
+        : { source: null, value: "" };
+    })(),
   };
 }
